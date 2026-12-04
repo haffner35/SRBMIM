@@ -30,7 +30,7 @@ def soft_clustering_regression(
     num_clusters=2,  # number of classes
     epochs=10000,
     lr=1e-3,
-    tau=1e-2,
+    tau=0.1,
     weight_norm_reg=1e-2,  # recommended to tune via CV
     max_tau=0.5,
     tau_growth=1.5,
@@ -56,6 +56,8 @@ def soft_clustering_regression(
 
     beta_ols = LinearRegression(fit_intercept=False).fit(x_numpy, y_numpy).coef_[0]
 
+    log_floor = 1e-4
+    y_log = torch.log10(y_tensor.clamp_min(log_floor))
     current_tau = float(tau)
 
     while True:
@@ -89,9 +91,11 @@ def soft_clustering_regression(
             preds_k = x_tensor.matmul(betas.t())
             y_hat = (u * preds_k).sum(dim=1)
 
-            loss = ((y_tensor - y_hat) ** 2).sum()
+            # Mean absolute error in the base 10 logarithmic domain.
+            y_hat_log = torch.log10(y_hat.clamp_min(log_floor))
+            loss = torch.abs(y_log - y_hat_log).mean()
 
-            if torch.isnan(loss) or torch.isnan(latent_feature).any() or torch.isnan(u).any():
+            if not torch.isfinite(loss) or torch.isnan(latent_feature).any() or torch.isnan(u).any():
                 nan_flag = True
                 break
 
@@ -142,9 +146,10 @@ para_list = ["bbp", "aph", "adg"]
 num_clusters = 2
 epochs = 10000
 lr = 1e-3
-tau = 1e-2
+tau = 0.1
 weight_norm_reg = 1e-2
 
+# Final coefficients, centers, memberships, and temperatures by IOP and wavelength.
 summary = {}
 for para in para_list:
     df = demo_data[f"{para}_aop"].copy()
@@ -164,8 +169,8 @@ for para in para_list:
             tau_used = tau
             u = np.full((len(df), num_clusters), 1.0 / num_clusters, dtype=float)
             summary[para][band] = {
-                "betas": betas,
-                "centers": centers,
+                "betas": np.ones((num_clusters, 1)),
+                "centers": np.zeros((num_clusters, 2)),
                 "u": u,
                 "tau": tau_used,
             }

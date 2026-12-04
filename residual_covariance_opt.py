@@ -1,6 +1,3 @@
-import matplotlib.pyplot as plt
-import matplotlib
-matplotlib.use('TkAgg')
 import torch
 import joblib
 import numpy as np
@@ -9,7 +6,6 @@ import torch.nn as nn
 import torch.nn.functional as F
 from sklearn.model_selection import train_test_split
 from torch.nn.utils.parametrizations import weight_norm
-from siop import get_water_iop
 from scipy.io import loadmat
 
 
@@ -40,13 +36,13 @@ seed = 0
 np.random.seed(seed)
 torch.manual_seed(seed)
 
-split_ratio = 0.2
+split_ratio = 0.8
 num_iter = 10000
 
-epsilon_reg = 1e-3
-softplus_reg = 1e-8
+epsilon_reg = 1e-4
+softplus_reg = 1e-4
 train_in_log = True
-log_eps = 1e-12
+log_eps = 1e-4
 
 use_cov_reg = True
 lambda_cov = 10
@@ -66,6 +62,7 @@ g1 = 0.1247
 paras = ["bbp", "aph", "adg"]
 paras2 = ["bbp", "aph", "adg"]
 
+# Final IOP estimates and posterior standard deviations (keys ending in _unc).
 inv_results = {}
 
 for para in paras:
@@ -101,6 +98,9 @@ for para in paras:
 
         M_beta = np.zeros((pixel_num, band_num))
         for j, band in enumerate(bands):
+            if band == 443:
+                M_beta[:, j] = 1.0
+                continue
 
             sr_para = saved_models[(para2, band)]
 
@@ -158,6 +158,7 @@ for para in paras:
 
     tril_idx = torch.tril_indices(band_num, band_num, device=device)
     I3 = torch.eye(3, dtype=dtype, device=device)
+    dof = max(band_num - 3, 1)
 
     L_vec = torch.zeros(len(tril_idx[0]), dtype=dtype, requires_grad=True, device=device)
     optimizer = torch.optim.Adam([L_vec], lr=1e-3)
@@ -172,6 +173,7 @@ for para in paras:
         d = torch.arange(band_num, device=device)
         L_mat[d, d] = F.softplus(L_mat[d, d]) + softplus_reg
         W = L_mat @ L_mat.T
+        W = W * (band_num / W.trace().clamp_min(1e-12)).detach()
 
         Q = torch.einsum("bji,jk->bik", A, W)
         Q = torch.einsum("bij,bjk->bik", Q, A)
@@ -180,12 +182,10 @@ for para in paras:
         x_pred = torch.linalg.solve(Q + epsilon_reg * I3, g)
 
         if train_in_log:
-            eps = 1e-4
-            x_pred_para = torch.clamp(x_pred[:, para_loc], min=eps)
-            loss_pred = torch.abs(torch.log10(x_pred_para / x_obs)).mean()
+            x_pred_para = torch.clamp(x_pred[:, para_loc], min=log_eps)
+            loss_pred = torch.abs(torch.log10(x_pred_para / x_obs.clamp_min(log_eps))).mean()
         else:
-            eps = 1e-4
-            x_pred_para = torch.clamp(x_pred[:, para_loc], min=eps)
+            x_pred_para = torch.clamp(x_pred[:, para_loc], min=log_eps)
             loss_pred = torch.mean((x_obs - x_pred_para) ** 2)
 
         # coverage regularization
@@ -198,23 +198,20 @@ for para in paras:
             r = b - Ax_pred
             rss = torch.einsum("bi,ij,bj->b", r, W, r)
 
-            dof = bands.shape[0] - 3
             sigma2 = (rss / dof).unsqueeze(-1).unsqueeze(-1)
             Sigma = sigma2 * Q_reg_inv
 
-            var_para = Sigma[:, para_loc, para_loc].clamp_min(1e-25)
+            var_para = Sigma[:, para_loc, para_loc].clamp_min(1e-20)
             std_para = torch.sqrt(var_para)
 
             if train_in_log:
-                eps = 1e-4
-                x_pred_para = torch.clamp(x_pred[:, para_loc], min=eps)
+                x_pred_para = torch.clamp(x_pred[:, para_loc], min=log_eps)
                 log10 = np.log(10)
-                log10_err = torch.log10(x_obs / x_pred_para)
+                log10_err = torch.log10(x_obs.clamp_min(log_eps) / x_pred_para)
                 sigma_log10 = std_para / (x_pred_para * log10)
-                z = log10_err / sigma_log10
+                z = log10_err / sigma_log10.clamp_min(1e-20)
             else:
-                eps = 1e-4
-                x_pred_para = torch.clamp(x_pred[:, para_loc], min=eps)
+                x_pred_para = torch.clamp(x_pred[:, para_loc], min=log_eps)
                 z = (x_obs - x_pred_para) / std_para
 
             abs_z = torch.abs(z).unsqueeze(1)
@@ -238,6 +235,7 @@ for para in paras:
         d = torch.arange(band_num, device=device)
         L_mat[d, d] = F.softplus(L_mat[d, d]) + softplus_reg
         W = L_mat @ L_mat.T
+        W = W * (band_num / W.trace().clamp_min(1e-12)).detach()
 
         Q_test = torch.einsum("bji,jk->bik", A_full[test_idx], W)
         Q_test = torch.einsum("bij,bjk->bik", Q_test, A_full[test_idx])
@@ -255,7 +253,7 @@ for para in paras:
         sigma2_test = (rss_test / dof).unsqueeze(-1).unsqueeze(-1)
         Sigma_test = sigma2_test * S_eps_inv
 
-        var_test = Sigma_test[:, para_loc, para_loc].clamp_min(1e-25)
+        var_test = Sigma_test[:, para_loc, para_loc].clamp_min(1e-20)
         std_test = torch.sqrt(var_test)
 
         x_inv = x_inv_tensor.cpu().numpy()
